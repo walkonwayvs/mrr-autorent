@@ -291,17 +291,40 @@ def should_rent(s, now):
     return None
 
 
+def top_up(s, now, target_ph, hours, max_btc):
+    hours = int(hours)
+    profile_id, algo = find_profile()
+    bal = balance()
+    basket = pick_rigs(algo, bal * 0.97, target_ph, hours, max_btc)
+    show(basket, bal, "WOULD RENT" if DRY else "RENT", hours)
+    if DRY or not basket:
+        return
+    s.setdefault("rented_at", now)
+    done, refused, unclear = rent(s, basket, profile_id, hours)
+    save(s)
+    msg = (f"⛏️ Top-up: rented {sum(c['ph'] for c in done):.2f} PH for {hours}h, "
+           f"about {sum(c['cost'] for c in done):.4f} ETH.")
+    if refused:
+        msg += "\nRefused: " + "; ".join(refused)
+    if unclear:
+        msg += "\nCHECK MRR, outcome unclear: " + "; ".join(unclear)
+    print(msg)
+    post(msg)
+
+
 def parse(argv):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--dry-run", action="store_true", help="show what the trigger would rent, without renting")
+    p.add_argument("--dry-run", action="store_true", help="show what would be rented, without renting")
+    p.add_argument("--now", nargs=3, type=float, metavar=("PH", "HOURS", "MAX_PRICE"),
+                   help="rent up to PH for HOURS now, at MAX_PRICE BTC per PH per day or less")
     return p.parse_args(argv)
 
 
 def main(argv=None, now=None):
     args = parse(argv)
     with open(HERE / "lock", "w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:                                         # a top-up waits its turn, a cron run just skips
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if args.now else fcntl.LOCK_NB))
         except OSError:
             print("another run is active")
             return
@@ -314,6 +337,9 @@ def run(args, now):
     CFG = json.loads(CONFIG.read_text())
     s = load_state()
 
+    if args.now:
+        top_up(s, now, *args.now)
+        return
     if s["rented"] and not DRY:
         watch(s, now)
         return

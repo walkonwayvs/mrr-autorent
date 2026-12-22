@@ -225,6 +225,17 @@ class AutorentTest(unittest.TestCase):
         self.assertIn("another run is active", out)
         self.assertEqual(self.puts, [])
 
+    def test_top_up(self):
+        self.launch()
+        self.puts.clear()
+        self.rigs = [rig(8, "Antminer T21", 0.2, 0.0008), rig(9, "S21 Hydro", 0.5, 0.0012)]
+        out = self.run_at(HOUR, "--now", "10", "24", "0.0009", "--dry-run")
+        self.assertIn("WOULD RENT 8 ", out)
+        self.assertEqual(self.puts, [])
+        self.run_at(HOUR, "--now", "10", "24", "0.0009")
+        self.assertEqual([(p["rig"], p["length"]) for p in self.puts], [(8, 24)])
+        self.assertEqual(self.state()["rentals"], [1001, 1002, 1008])
+
 
 if __name__ == "__main__":
     unittest.main()
