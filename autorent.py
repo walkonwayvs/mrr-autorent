@@ -31,8 +31,7 @@ DRY = False                  # --dry-run prints Discord posts instead of sending
 def load_state():
     if STATE.exists():
         return json.loads(STATE.read_text())
-    return {"samples": [], "rented": False, "rentals": [], "started": {}, "warned": [],
-            "final_sent": False, "errors": 0}
+    return {"samples": [], "rented": False, "rentals": [], "warned": [], "final_sent": False, "errors": 0}
 
 
 def save(s):
@@ -191,8 +190,8 @@ def rent(s, basket, profile_id, hours, now):
             continue
         done.append(c)
         if isinstance(r, dict) and r.get("id") is not None:
-            s["rentals"].append(r["id"])
-            s["started"][str(r["id"])] = now
+            s["rentals"].append({"id": r["id"], "start": now, "end": now + hours * 3600})
+            s["final_sent"] = False
         else:
             unclear.append(f"{c['name'][:30]}: rented, but no rental id came back")
         save(s)
@@ -214,13 +213,17 @@ def rental(rid):
 
 def estimate(s, now):
     """Add the coins mined since the last run: our hashes / hashes per block * reward after the pool fee."""
-    since = s.get("estimated_at", s["rented_at"])
+    since = s.get("estimated_at", 0)
+    hashes = 0
     try:
         difficulty = chain()[1]
-        rate = sum(rental(rid)[2] for rid in s["rentals"])
+        for r in s["rentals"]:
+            seconds = min(now, r["end"]) - max(since, r["start"])
+            if seconds > 0:
+                hashes += rental(r["id"])[2] * seconds
     except Exception:
         return                       # estimated_at stays put, so the next run covers this gap
-    blocks = rate * (now - since) / (difficulty * 2 ** 32)
+    blocks = hashes / (difficulty * 2 ** 32)
     s["coins"] = s.get("coins", 0) + blocks * CFG["block_reward"] * (1 - CFG["pool_fee"])
     s["estimated_at"] = now
 
@@ -228,8 +231,9 @@ def estimate(s, now):
 def warn_slow(s, now):
     """One warning per rig that has settled in and still delivers under half its hashrate."""
     slow = []
-    for rid in s["rentals"]:
-        if rid in s["warned"] or now < s["started"][str(rid)] + SETTLE:
+    for r in s["rentals"]:
+        rid = r["id"]
+        if rid in s["warned"] or not r["start"] + SETTLE <= now <= r["end"]:
             continue
         try:
             name, pct, _ = rental(rid)
@@ -245,25 +249,24 @@ def warn_slow(s, now):
 
 def report(s):
     lines = []
-    for rid in s["rentals"]:
+    for r in s["rentals"]:
         try:
-            name, pct, _ = rental(rid)
+            name, pct, _ = rental(r["id"])
             lines.append(f"• {name}: {pct:.0f}% delivered")
         except Exception as e:
-            lines.append(f"• rental {rid}: couldn't read ({str(e)[:60]})")
+            lines.append(f"• rental {r['id']}: couldn't read ({str(e)[:60]})")
     post("🏁 Rentals finished.\n" + "\n".join(lines)
          + f"\nAbout {s.get('coins', 0):.1f} {CFG['coin']} mined (estimate, the pool has the real number)")
 
 
 def watch(s, now):
-    if s["final_sent"]:
+    if s["final_sent"] or not s["rentals"]:
         return
-    if now >= s["rented_at"] + CFG["rental_hours"] * 3600 + 600:
+    estimate(s, now)
+    warn_slow(s, now)
+    if now >= max(r["end"] for r in s["rentals"]) + 600:
         report(s)
         s["final_sent"] = True
-    else:
-        estimate(s, now)
-        warn_slow(s, now)
     save(s)
 
 
@@ -300,7 +303,6 @@ def top_up(s, now, target_ph, hours, max_btc):
     show(basket, bal, "WOULD RENT" if DRY else "RENT", hours)
     if DRY or not basket:
         return
-    s.setdefault("rented_at", now)
     done, refused, unclear = rent(s, basket, profile_id, hours, now)
     save(s)
     msg = (f"⛏️ Top-up: rented {sum(c['ph'] for c in done):.2f} PH for {hours}h, "
@@ -343,9 +345,10 @@ def run(args, now):
     if args.now:
         top_up(s, now, *args.now)
         return
-    if s["rented"] and not DRY:
+    if not DRY:
         watch(s, now)
-        return
+        if s["rented"]:
+            return
 
     reason = "dry run" if DRY else should_rent(s, now)
     if not DRY:
@@ -372,7 +375,7 @@ def run(args, now):
         save(s)
         return
 
-    s.update(rented=True, rented_at=now)
+    s["rented"] = True
     save(s)                                          # mark first so a crash can't rent twice
     done, refused, unclear = rent(s, basket, profile_id, hours, now)
     if not done and not unclear:

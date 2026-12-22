@@ -250,7 +250,7 @@ class AutorentTest(unittest.TestCase):
         self.assertEqual(self.puts, [])
         self.run_at(HOUR, "--now", "10", "24", "0.0009")
         self.assertEqual([(p["rig"], p["length"]) for p in self.puts], [(8, 24)])
-        self.assertEqual(self.state()["rentals"], [1001, 1002, 1008])
+        self.assertEqual([r["id"] for r in self.state()["rentals"]], [1001, 1002, 1008])
 
     def test_spends_the_chosen_balance(self):
         self.launch()
@@ -271,6 +271,35 @@ class AutorentTest(unittest.TestCase):
         out = self.run_at(0, "--dry-run")
         self.assertIn("WOULD RENT 3 ", out)
         self.assertEqual(out.count("WOULD RENT"), 1)
+
+    def test_shorter_top_up_stops_counting_when_it_ends(self):
+        self.launch(runs=4)                          # two rentals for 48h, starting at 900s
+        self.rigs = [rig(8, "S19")]
+        self.run_at(900 + HOUR, "--now", "1", "24", "0.0009")
+        for h in range(1, 51):
+            self.run_at(900 + h * HOUR)
+        per_rental_hour = 100e12 * HOUR / (self.difficulty * 2 ** 32) * 4 * 0.97
+        self.assertAlmostEqual(self.state()["coins"], (2 * 48 + 24) * per_rental_hour, places=6)
+
+    def test_summary_waits_for_the_last_rental(self):
+        self.launch(runs=4)
+        self.rigs = [rig(8, "S19")]
+        self.run_at(900 + 10 * HOUR, "--now", "1", "48", "0.0009")
+        self.posts.clear()
+        self.run_at(900 + 49 * HOUR)
+        self.assertEqual(self.posts, [])
+        self.run_at(900 + 59 * HOUR)
+        self.assertEqual(len(self.posts), 1)
+        self.assertIn("Rentals finished", self.posts[0])
+        self.run_at(900 + 60 * HOUR)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_top_up_alone_is_watched_too(self):
+        self.run_at(-HOUR, "--now", "1", "24", "0.0009")
+        self.posts.clear()
+        self.run_at(24 * HOUR)
+        self.assertIn("Rentals finished", self.posts[0])
+
 
 
 if __name__ == "__main__":
