@@ -13,6 +13,9 @@
   "height_key": "rete.altezza",
   "difficulty_key": "rete.difficolta",
   "max_height": 60000,
+  "coin": "HGN",
+  "block_reward": 4,
+  "pool_fee": 0.03,
 
   "target_ph": 2.0,
   "rental_hours": 48,

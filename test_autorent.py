@@ -146,6 +146,29 @@ class AutorentTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.run_at(0, "--dry-run")
 
+    def test_estimates_coins_from_hashrate_and_difficulty(self):
+        self.launch(runs=4)
+        self.run_at(900 + HOUR)
+        # two rentals at 100 TH/s each for an hour
+        expected = 2 * 100e12 * HOUR / (self.difficulty * 2 ** 32) * 4 * 0.97
+        self.assertAlmostEqual(self.state()["coins"], expected, places=6)
+
+    def test_estimate_catches_up_after_chain_page_outage(self):
+        self.launch(runs=4)
+        self.height = None
+        self.run_at(900 + HOUR)
+        self.height = 100
+        self.run_at(900 + 2 * HOUR)
+        expected = 2 * 100e12 * 2 * HOUR / (self.difficulty * 2 ** 32) * 4 * 0.97
+        self.assertAlmostEqual(self.state()["coins"], expected, places=6)
+
+    def test_flags_dead_rig_after_45_minutes(self):
+        self.delivered = {1001: 0}
+        self.launch(runs=4)
+        self.run_at(900 + 46 * 60)
+        self.assertIn("rig1001 (0%)", self.posts[-1])
+        self.assertNotIn("rig1002", self.posts[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

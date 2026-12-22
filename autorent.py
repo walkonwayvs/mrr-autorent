@@ -174,18 +174,65 @@ def rent(s, basket, profile_id, hours):
     return done, refused
 
 
+def rental(rid):
+    """(rig name, percent delivered, hashes per second) for one rental."""
+    r = mrr("GET", f"/rental/{rid}")
+    avg = r["hashrate"].get("average") or {}
+    pct = float(avg.get("percent") or 0)
+    if avg.get("hash") not in (None, "") and avg.get("type"):
+        rate = float(avg["hash"]) * UNIT[avg["type"].lower()]
+    else:
+        adv = r["hashrate"]["advertised"]
+        rate = float(adv["hash"]) * UNIT[adv["type"].lower()] * pct / 100
+    return r["rig"]["name"][:40], pct, rate
+
+
+def estimate(s, now):
+    """Add the coins mined since the last run: our hashes / hashes per block * reward after the pool fee."""
+    since = s.get("estimated_at", s["rented_at"])
+    try:
+        difficulty = chain()[1]
+        rate = sum(rental(rid)[2] for rid in s["rentals"])
+    except Exception:
+        return                       # estimated_at stays put, so the next run covers this gap
+    blocks = rate * (now - since) / (difficulty * 2 ** 32)
+    s["coins"] = s.get("coins", 0) + blocks * CFG["block_reward"] * (1 - CFG["pool_fee"])
+    s["estimated_at"] = now
+
+
+def health_check(s):
+    slow = []
+    for rid in s["rentals"]:
+        try:
+            name, pct, _ = rental(rid)
+            if pct < 50:
+                slow.append(f"{name} ({pct:.0f}%)")
+        except Exception:
+            slow.append(f"rental {rid} (couldn't read)")
+    if slow:
+        post("⚠️ Under half their hashrate after 45 minutes: " + "; ".join(slow))
+    else:
+        post("✅ Every rental is mining after 45 minutes.")
+
+
 def report(s, final=False):
     lines = []
     for rid in s["rentals"]:
         try:
-            r = mrr("GET", f"/rental/{rid}")
-            lines.append(f"• {r['rig']['name'][:40]}: {float(r['hashrate']['average'].get('percent', 0)):.0f}% delivered")
+            name, pct, _ = rental(rid)
+            lines.append(f"• {name}: {pct:.0f}% delivered")
         except Exception as e:
             lines.append(f"• rental {rid}: couldn't read ({str(e)[:60]})")
-    post(("🏁 Rentals finished.\n" if final else "📊 Rental update.\n") + "\n".join(lines))
+    post(("🏁 Rentals finished.\n" if final else "📊 Rental update.\n") + "\n".join(lines)
+         + f"\nAbout {s.get('coins', 0):.1f} {CFG['coin']} so far (estimate, the pool has the real number)")
 
 
 def watch(s, now):
+    if now < s["rented_at"] + CFG["rental_hours"] * 3600 + 300:
+        estimate(s, now)
+    if not s.get("health_sent") and now >= s["rented_at"] + 45 * 60:
+        health_check(s)
+        s["health_sent"] = True
     if not s["final_sent"] and now >= s["rented_at"] + CFG["rental_hours"] * 3600 + 600:
         report(s, final=True)
         s["final_sent"] = True
