@@ -169,6 +169,12 @@ class AutorentTest(unittest.TestCase):
         self.assertIn("rig1001 (0%)", self.posts[-1])
         self.assertNotIn("rig1002", self.posts[-1])
 
+    def test_skips_rigs_that_charge_extra_in_eth(self):
+        self.rigs = [rig(1, "S19"), rig(2, "S19"), rig(3, "S21", btc=0.0004, eth=0.0008 * 32)]
+        out = self.run_at(0, "--dry-run")
+        self.assertIn("WOULD RENT 1 ", out)
+        self.assertNotIn("WOULD RENT 3 ", out)
+
 
 if __name__ == "__main__":
     unittest.main()

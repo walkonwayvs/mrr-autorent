@@ -107,10 +107,22 @@ def usable(rig, hours):
             and float(rig["minhours"]) <= hours <= float(rig["maxhours"]))
 
 
+def eth_per_btc(rigs):
+    """The going ETH/BTC rate, taken as the median across every listing."""
+    ratios = []
+    for r in rigs:
+        try:
+            ratios.append(float(r["price"]["ETH"]["price"]) / float(r["price"]["BTC"]["price"]))
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            pass
+    return sorted(ratios)[len(ratios) // 2] if ratios else 0
+
+
 def pick_rigs(algo, budget, target_ph, hours, max_btc):
     """Cheapest usable rigs first, until the target or the budget runs out."""
-    choices = []
-    for r in search_rigs(algo, hours):
+    choices, rigs = [], search_rigs(algo, hours)
+    rate = eth_per_btc(rigs)
+    for r in rigs:
         try:
             if not usable(r, hours):
                 continue
@@ -118,8 +130,8 @@ def pick_rigs(algo, budget, target_ph, hours, max_btc):
             adv = r["hashrate"]["advertised"]
             ph = float(adv["hash"]) * UNIT[adv["type"].lower()] / UNIT["ph"]
             price = per_ph(r["price"]["ETH"], unit)
-            btc_ph = per_ph(r["price"]["BTC"], unit)
-        except (KeyError, TypeError, ValueError):
+            btc_ph = price / rate        # what we'd really pay, in BTC so caps are comparable
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
             continue
         if btc_ph <= max_btc and 0.05 <= ph <= 1.5:
             choices.append({"id": r["id"], "name": r["name"], "ph": ph, "btc_ph": btc_ph,
