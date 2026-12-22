@@ -21,7 +21,7 @@ UNIT = {"hash": 1, "kh": 1e3, "mh": 1e6, "gh": 1e9, "th": 1e12, "ph": 1e15, "eh"
 MRR_FEE = 1.03               # MRR adds 3% on top of the listed price
 STATUS_EVERY = 6 * 3600
 TRIGGER_BLOCKS = 10          # this many new blocks...
-TRIGGER_WINDOW = 14 * 60     # ...in about this long means difficulty has caught up
+TRIGGER_WINDOW = (14 * 60, 30 * 60)      # ...since a sample this old means difficulty has caught up
 
 CFG = {}
 DRY = False                  # --dry-run prints Discord posts instead of sending them
@@ -265,6 +265,8 @@ def watch(s, now):
 
 def should_rent(s, now):
     """Why it's time to rent, or None."""
+    if s.get("triggered"):
+        return s["triggered"]
     launch = datetime.fromisoformat(CFG["launch_time"]).timestamp()
     if now < launch:
         return None
@@ -272,9 +274,9 @@ def should_rent(s, now):
         h = chain()[0]
     except Exception:
         h = None
-    if h is not None and h < CFG["max_height"]:      # above this it's still the old testnet
-        s["samples"] = [x for x in s["samples"] if now - x[0] <= 3 * 3600] + [[now, h]]
-        older = [x for x in s["samples"] if now - x[0] >= TRIGGER_WINDOW]
+    if h is not None and 0 < h < CFG["max_height"]:  # above this it's still the old testnet
+        s["samples"] = [x for x in s["samples"] if now - x[0] <= 3 * 3600 and x[1] <= h] + [[now, h]]
+        older = [x for x in s["samples"] if TRIGGER_WINDOW[0] <= now - x[0] <= TRIGGER_WINDOW[1]]
         if older and h - older[-1][1] >= TRIGGER_BLOCKS:
             pace = (now - older[-1][0]) / (h - older[-1][1])
             return f"blocks now about every {pace:.0f}s (height {h})"
@@ -306,6 +308,7 @@ def main(argv=None, now=None):
 
     reason = "dry run" if DRY else should_rent(s, now)
     if not DRY:
+        s["triggered"] = reason
         save(s)
     if not reason:
         return

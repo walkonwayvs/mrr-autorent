@@ -201,6 +201,21 @@ class AutorentTest(unittest.TestCase):
         self.launch(runs=6)
         self.assertEqual(len(self.state()["rentals"]), 2)
 
+    def test_outage_does_not_look_like_a_burst_of_blocks(self):
+        self.height = 1
+        self.run_at(300)
+        self.height = 12                             # 11 blocks, but over two hours
+        self.run_at(300 + 2 * HOUR)
+        self.assertEqual(self.puts, [])
+
+    def test_trigger_survives_an_empty_market(self):
+        rigs, self.rigs = self.rigs, []
+        self.launch(runs=5)
+        self.assertIn("no rigs fit", self.posts[0])
+        self.rigs = rigs
+        self.run_at(2 * HOUR)                        # no new blocks since, still rents
+        self.assertEqual(len(self.puts), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
