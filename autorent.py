@@ -104,6 +104,7 @@ def usable(rig, hours):
     # Plenty of owners only put the model in the description, so match on both.
     text = f"{rig['name']} {rig.get('description') or ''}"
     return (re.search(CFG["good_names"], text, re.I) and not re.search(CFG["bad_names"], text, re.I)
+            and float(rig.get("rpi") or 0) >= CFG["min_rpi"]
             and str(rig.get("online")).lower() in ("true", "1")
             and str(rig["status"].get("rented")).lower() in ("false", "0")
             and str(rig["price"][CFG["currency"]].get("enabled")).lower() in ("true", "1")

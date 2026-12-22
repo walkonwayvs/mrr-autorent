@@ -20,7 +20,7 @@ def rig(rid, name, ph=0.1, btc=0.0005, eth=None, **extra):
     """A rig as MRR lists it. Prices are per PH per day; 1 BTC is worth 32 ETH here."""
     eth = btc * 32 if eth is None else eth
     return {"id": rid, "name": name, "description": "", "online": True, "status": {"rented": False},
-            "minhours": 3, "maxhours": 96,
+            "minhours": 3, "maxhours": 96, "rpi": "100.00",
             "price": {"type": "th", "BTC": {"price": btc / 1000, "enabled": True},
                       "ETH": {"price": eth / 1000, "enabled": True}},
             "hashrate": {"advertised": {"hash": ph * 1000, "type": "th"}}, **extra}
@@ -250,6 +250,12 @@ class AutorentTest(unittest.TestCase):
         spent = float(out.split("PH for 48h, ")[1].split(" of")[0])
         self.assertLessEqual(spent, 0.0005 * CONFIG["spend_share"])
         self.assertGreater(spent, 0)
+
+    def test_skips_unreliable_rigs(self):
+        self.rigs = [rig(1, "S19", rpi="72.10"), rig(2, "S19", rpi=None), rig(3, "S19", rpi="98.40")]
+        out = self.run_at(0, "--dry-run")
+        self.assertIn("WOULD RENT 3 ", out)
+        self.assertEqual(out.count("WOULD RENT"), 1)
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@
   "rental_hours": 48,
   "spend_share": 0.85,
   "max_btc_per_ph_day": 0.0007,
+  "min_rpi": 90,
   "good_names": "s19|s21|antminer|bitmain",
   "bad_names": "whatsminer|m30|m31|m50|m60|avalon"
 }
