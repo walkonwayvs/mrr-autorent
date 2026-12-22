@@ -1,5 +1,6 @@
 """Offline tests: a fake MiningRigRentals, chain page and Discord. Nothing here touches the network."""
 import contextlib
+import fcntl
 import io
 import json
 import pathlib
@@ -215,6 +216,14 @@ class AutorentTest(unittest.TestCase):
         self.rigs = rigs
         self.run_at(2 * HOUR)                        # no new blocks since, still rents
         self.assertEqual(len(self.puts), 2)
+
+    def test_overlapping_run_does_nothing(self):
+        self.height = 3
+        with open(autorent.HERE / "lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            out = self.run_at(CONFIG["deadline_hours"] * HOUR)
+        self.assertIn("another run is active", out)
+        self.assertEqual(self.puts, [])
 
 
 if __name__ == "__main__":

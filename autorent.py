@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Rent SHA-256 rigs on MiningRigRentals once a new chain's difficulty catches up."""
 import argparse
+import fcntl
 import hashlib
 import hmac
 import json
@@ -34,7 +35,9 @@ def load_state():
 
 
 def save(s):
-    STATE.write_text(json.dumps(s))
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(s))
+    tmp.replace(STATE)
 
 
 def post(msg):
@@ -295,9 +298,18 @@ def parse(argv):
 
 
 def main(argv=None, now=None):
-    global CFG, DRY
     args = parse(argv)
-    now = time.time() if now is None else now
+    with open(HERE / "lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("another run is active")
+            return
+        run(args, time.time() if now is None else now)
+
+
+def run(args, now):
+    global CFG, DRY
     DRY = args.dry_run
     CFG = json.loads(CONFIG.read_text())
     s = load_state()
