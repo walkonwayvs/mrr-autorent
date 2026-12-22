@@ -1,0 +1,9 @@
+config.json
+state.json
+state.tmp
+lock
+last_error
+*.log
+*.bak*
+__pycache__/
+*.pyc

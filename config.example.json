@@ -1,0 +1,23 @@
+{
+  "mrr_key": "YOUR_MRR_API_KEY",
+  "mrr_secret": "YOUR_MRR_API_SECRET",
+  "discord_webhook": "https://discord.com/api/webhooks/YOUR/WEBHOOK",
+
+  "profile": "your-mrr-pool-profile",
+  "pool_host": "hegemon-pool.com",
+  "pool_user": "hgn_yourminerid",
+
+  "launch_time": "2026-12-18T15:00:00+00:00",
+  "deadline_hours": 9,
+  "chain_api": "https://hegemon.dreamteamcrypto.xyz/api/status",
+  "height_key": "rete.altezza",
+  "difficulty_key": "rete.difficolta",
+  "max_height": 60000,
+
+  "target_ph": 2.0,
+  "rental_hours": 48,
+  "spend_share": 0.85,
+  "max_btc_per_ph_day": 0.0007,
+  "good_names": "s19|s21|antminer|bitmain",
+  "bad_names": "whatsminer|m30|m31|m50|m60|avalon"
+}

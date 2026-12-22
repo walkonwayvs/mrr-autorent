@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""Rent SHA-256 rigs on MiningRigRentals once a new chain's difficulty catches up."""
+import argparse
+import hashlib
+import hmac
+import json
+import pathlib
+import re
+import sys
+import time
+import urllib.request
+from datetime import datetime
+
+HERE = pathlib.Path(__file__).resolve().parent
+CONFIG = HERE / "config.json"
+STATE = HERE / "state.json"
+BASE = "https://www.miningrigrentals.com/api/v2"
+UA = {"User-Agent": "mrr-autorent"}
+UNIT = {"hash": 1, "kh": 1e3, "mh": 1e6, "gh": 1e9, "th": 1e12, "ph": 1e15, "eh": 1e18}
+
+MRR_FEE = 1.03               # MRR adds 3% on top of the listed price
+STATUS_EVERY = 6 * 3600
+TRIGGER_BLOCKS = 10          # this many new blocks...
+TRIGGER_WINDOW = 14 * 60     # ...in about this long means difficulty has caught up
+
+CFG = {}
+DRY = False                  # --dry-run prints Discord posts instead of sending them
+
+
+def load_state():
+    if STATE.exists():
+        return json.loads(STATE.read_text())
+    return {"samples": [], "rented": False, "rentals": [], "last_status": 0, "final_sent": False, "errors": 0}
+
+
+def save(s):
+    STATE.write_text(json.dumps(s))
+
+
+def post(msg):
+    if DRY:
+        print("[discord]", msg)
+        return
+    req = urllib.request.Request(CFG["discord_webhook"], data=json.dumps({"content": msg[:1900]}).encode(),
+                                 headers={**UA, "Content-Type": "application/json"})
+    urllib.request.urlopen(req, timeout=20)
+
+
+_last_nonce = 0
+
+
+def mrr(method, endpoint, body=None):
+    global _last_nonce
+    _last_nonce = nonce = max(int(time.time() * 10000), _last_nonce + 1)
+    sign = hmac.new(CFG["mrr_secret"].encode(), f"{CFG['mrr_key']}{nonce}{endpoint}".encode(), hashlib.sha1)
+    req = urllib.request.Request(
+        BASE + endpoint, method=method, data=None if body is None else json.dumps(body).encode(),
+        headers={**UA, "Content-Type": "application/json", "x-api-key": CFG["mrr_key"],
+                 "x-api-nonce": str(nonce), "x-api-sign": sign.hexdigest()})
+    out = json.loads(urllib.request.urlopen(req, timeout=30).read())
+    if not out.get("success"):
+        raise RuntimeError(f"MRR {method} {endpoint} failed: {json.dumps(out)[:300]}")
+    return out["data"]
+
+
+def chain():
+    """Current (height, difficulty) from the configured JSON status page."""
+    raw = urllib.request.urlopen(urllib.request.Request(CFG["chain_api"], headers=UA), timeout=20).read()
+    status = json.loads(raw)
+
+    def dig(path):
+        value = status
+        for key in path.split("."):
+            value = value[key]
+        return value
+
+    return int(dig(CFG["height_key"])), float(dig(CFG["difficulty_key"]))
+
+
+def per_ph(price, unit):
+    return float(price["price"]) * UNIT["ph"] / UNIT[unit.lower()]
+
+
+def search_rigs(algo, hours):
+    found = []
+    for offset in range(0, 1500, 100):
+        q = {"type": algo, "currency": "ETH", "count": 100, "offset": offset, "orderby": "price",
+             "orderdir": "asc", "minhours": {"max": hours}, "maxhours": {"min": hours}}
+        try:
+            page = mrr("GET", "/rig", q)
+        except Exception:
+            page = mrr("POST", "/rig", q)
+        records = page.get("records", [])
+        found += records
+        if len(records) < 100:
+            break
+    return found
+
+
+def usable(rig, hours):
+    # Plenty of owners only put the model in the description, so match on both.
+    text = f"{rig['name']} {rig.get('description') or ''}"
+    return (re.search(CFG["good_names"], text, re.I) and not re.search(CFG["bad_names"], text, re.I)
+            and str(rig.get("online")).lower() in ("true", "1")
+            and str(rig["status"].get("rented")).lower() in ("false", "0")
+            and str(rig["price"]["ETH"].get("enabled")).lower() in ("true", "1")
+            and float(rig["minhours"]) <= hours <= float(rig["maxhours"]))
+
+
+def pick_rigs(algo, budget, target_ph, hours, max_btc):
+    """Cheapest usable rigs first, until the target or the budget runs out."""
+    choices = []
+    for r in search_rigs(algo, hours):
+        try:
+            if not usable(r, hours):
+                continue
+            unit = r["price"]["type"]
+            adv = r["hashrate"]["advertised"]
+            ph = float(adv["hash"]) * UNIT[adv["type"].lower()] / UNIT["ph"]
+            price = per_ph(r["price"]["ETH"], unit)
+            btc_ph = per_ph(r["price"]["BTC"], unit)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if btc_ph <= max_btc and 0.05 <= ph <= 1.5:
+            choices.append({"id": r["id"], "name": r["name"], "ph": ph, "btc_ph": btc_ph,
+                            "cost": price * ph * hours / 24 * MRR_FEE})
+    basket, ph_sum, spent = [], 0.0, 0.0
+    for c in sorted(choices, key=lambda c: c["btc_ph"]):
+        if ph_sum >= target_ph:
+            break
+        if ph_sum + c["ph"] <= target_ph * 1.15 and spent + c["cost"] <= budget:
+            basket.append(c)
+            ph_sum += c["ph"]
+            spent += c["cost"]
+    return basket
+
+
+def find_profile():
+    """The saved MRR pool profile, refusing to go on if it points somewhere unexpected."""
+    for p in mrr("GET", "/account/profile"):
+        if p.get("name") == CFG["profile"]:
+            first = (p.get("pools") or [{}])[0]
+            if CFG["pool_host"] not in str(first.get("host", "")) \
+                    or not str(first.get("user", "")).startswith(CFG["pool_user"]):
+                raise RuntimeError(f"profile {CFG['profile']} doesn't point at {CFG['pool_host']} / {CFG['pool_user']}")
+            return p["id"], p["algo"]["name"]
+    raise RuntimeError(f"no MRR pool profile named {CFG['profile']}")
+
+
+def balance():
+    return float(mrr("GET", "/account/balance")["ETH"]["confirmed"])
+
+
+def show(basket, bal, verb, hours):
+    for c in basket:
+        print(f"{verb} {c['id']} {c['name'][:36]} {c['ph'] * 1000:.0f} TH "
+              f"{c['cost']:.5f} ETH ({c['btc_ph']:.6f} BTC/PH/day)")
+    print(f"total {sum(c['ph'] for c in basket):.2f} PH for {hours}h, "
+          f"{sum(c['cost'] for c in basket):.5f} of {bal:.5f} ETH")
+
+
+def rent(s, basket, profile_id, hours):
+    """Rent every rig in the basket. Returns (rented, refused)."""
+    done, refused = [], []
+    for c in basket:
+        try:
+            r = mrr("PUT", "/rental", {"rig": c["id"], "length": hours, "profile": profile_id, "currency": "ETH"})
+        except Exception as e:
+            refused.append(f"{c['name'][:30]}: {str(e)[:80]}")
+            continue
+        done.append(c)
+        s["rentals"].append(r["id"])
+        save(s)
+    return done, refused
+
+
+def report(s, final=False):
+    lines = []
+    for rid in s["rentals"]:
+        try:
+            r = mrr("GET", f"/rental/{rid}")
+            lines.append(f"• {r['rig']['name'][:40]}: {float(r['hashrate']['average'].get('percent', 0)):.0f}% delivered")
+        except Exception as e:
+            lines.append(f"• rental {rid}: couldn't read ({str(e)[:60]})")
+    post(("🏁 Rentals finished.\n" if final else "📊 Rental update.\n") + "\n".join(lines))
+
+
+def watch(s, now):
+    if not s["final_sent"] and now >= s["rented_at"] + CFG["rental_hours"] * 3600 + 600:
+        report(s, final=True)
+        s["final_sent"] = True
+    elif not s["final_sent"] and now - s["last_status"] >= STATUS_EVERY:
+        report(s)
+        s["last_status"] = now
+    save(s)
+
+
+def should_rent(s, now):
+    """Why it's time to rent, or None."""
+    launch = datetime.fromisoformat(CFG["launch_time"]).timestamp()
+    if now < launch:
+        return None
+    try:
+        h = chain()[0]
+    except Exception:
+        h = None
+    if h is not None and h < CFG["max_height"]:      # above this it's still the old testnet
+        s["samples"] = [x for x in s["samples"] if now - x[0] <= 3 * 3600] + [[now, h]]
+        older = [x for x in s["samples"] if now - x[0] >= TRIGGER_WINDOW]
+        if older and h - older[-1][1] >= TRIGGER_BLOCKS:
+            pace = (now - older[-1][0]) / (h - older[-1][1])
+            return f"blocks now about every {pace:.0f}s (height {h})"
+    if now >= launch + CFG["deadline_hours"] * 3600:
+        return "deadline reached"
+    return None
+
+
+def parse(argv):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--dry-run", action="store_true", help="show what the trigger would rent, without renting")
+    return p.parse_args(argv)
+
+
+def main(argv=None, now=None):
+    global CFG, DRY
+    args = parse(argv)
+    now = time.time() if now is None else now
+    DRY = args.dry_run
+    CFG = json.loads(CONFIG.read_text())
+    s = load_state()
+
+    if s["rented"] and not DRY:
+        watch(s, now)
+        return
+
+    reason = "dry run" if DRY else should_rent(s, now)
+    if not DRY:
+        save(s)
+    if not reason:
+        return
+
+    hours = CFG["rental_hours"]
+    profile_id, algo = find_profile()
+    bal = balance()
+    basket = pick_rigs(algo, bal * CFG["spend_share"], CFG["target_ph"], hours, CFG["max_btc_per_ph_day"])
+    if DRY:
+        try:
+            print("chain height now:", chain()[0])
+        except Exception as e:
+            print("couldn't read the chain page:", e)
+        show(basket, bal, "WOULD RENT", hours)
+        return
+    if not basket:
+        s["errors"] += 1
+        if s["errors"] % 12 == 1:                    # hourly on a 5 minute cron
+            post(f"⚠️ Time to rent ({reason}) but no rigs fit the price and budget. Retrying.")
+        save(s)
+        return
+
+    s.update(rented=True, rented_at=now, last_status=now)
+    save(s)                                          # mark first so a crash can't rent twice
+    done, refused = rent(s, basket, profile_id, hours)
+    if not done:
+        s["rented"] = False                          # nothing went through, safe to try again
+        save(s)
+        post("⚠️ Every rental attempt failed, will retry.\n" + "\n".join(refused))
+        return
+    msg = (f"⛏️ Rented {sum(c['ph'] for c in done):.2f} PH for {hours}h ({reason}), "
+           f"about {sum(c['cost'] for c in done):.4f} ETH.\n"
+           + "\n".join(f"• {c['name'][:40]}: {c['ph'] * 1000:.0f} TH/s" for c in done))
+    if refused:
+        msg += "\nRefused: " + "; ".join(refused)
+    post(msg)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        print("error:", e)
+        mark = HERE / "last_error"
+        if not DRY and (not mark.exists() or time.time() - float(mark.read_text()) >= 3600):
+            try:                                     # at most one error post an hour
+                post(f"⚠️ mrr-autorent error: {str(e)[:300]}")
+                mark.write_text(str(time.time()))
+            except Exception:
+                pass
+        sys.exit(1)

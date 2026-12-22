@@ -1,0 +1,151 @@
+"""Offline tests: a fake MiningRigRentals, chain page and Discord. Nothing here touches the network."""
+import contextlib
+import io
+import json
+import pathlib
+import tempfile
+import unittest
+import urllib.request
+from datetime import datetime
+
+import autorent
+
+CONFIG = json.loads((pathlib.Path(__file__).parent / "config.example.json").read_text())
+LAUNCH = datetime.fromisoformat(CONFIG["launch_time"]).timestamp()
+HOUR = 3600
+
+
+def rig(rid, name, ph=0.1, btc=0.0005, eth=None, **extra):
+    """A rig as MRR lists it. Prices are per PH per day; 1 BTC is worth 32 ETH here."""
+    eth = btc * 32 if eth is None else eth
+    return {"id": rid, "name": name, "description": "", "online": True, "status": {"rented": False},
+            "minhours": 3, "maxhours": 96,
+            "price": {"type": "th", "BTC": {"price": btc / 1000, "enabled": True},
+                      "ETH": {"price": eth / 1000, "enabled": True}},
+            "hashrate": {"advertised": {"hash": ph * 1000, "type": "th"}}, **extra}
+
+
+class Reply:
+    def __init__(self, body):
+        self.body = json.dumps(body).encode()
+
+    def read(self):
+        return self.body
+
+
+class AutorentTest(unittest.TestCase):
+    def setUp(self):
+        self.height, self.difficulty = 0, 1e10
+        self.rigs = [rig(1, "Antminer S19j Pro"), rig(2, "Bitmain S21 XP", 0.27, 0.00052)]
+        self.balance = {"ETH": {"confirmed": "0.14"}, "BTC": {"confirmed": "0.004"}}
+        self.delivered = {}          # rental id -> percent, 100 unless set
+        self.posts, self.puts = [], []
+        self.put_error = None
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        folder = pathlib.Path(tmp.name)
+        (folder / "config.json").write_text(json.dumps(CONFIG))
+        for name, value in {"HERE": folder, "CONFIG": folder / "config.json", "STATE": folder / "state.json"}.items():
+            self.addCleanup(setattr, autorent, name, getattr(autorent, name))
+            setattr(autorent, name, value)
+        self.addCleanup(setattr, urllib.request, "urlopen", urllib.request.urlopen)
+        urllib.request.urlopen = self.urlopen
+
+    def urlopen(self, req, timeout=0):
+        if req.full_url == CONFIG["discord_webhook"]:
+            self.posts.append(json.loads(req.data)["content"])
+            return Reply({})
+        if req.full_url == CONFIG["chain_api"]:
+            if self.height is None:
+                raise OSError("chain page down")
+            return Reply({"rete": {"altezza": self.height, "difficolta": self.difficulty}})
+        self.assertTrue(req.full_url.startswith(autorent.BASE))
+        return Reply({"success": True, "data": self.mrr(req.get_method(), req.full_url[len(autorent.BASE):], req.data)})
+
+    def mrr(self, method, endpoint, data):
+        body = json.loads(data) if data else {}
+        if endpoint == "/account/profile":
+            return [{"id": 77, "name": CONFIG["profile"], "algo": {"name": "sha256ab"},
+                     "pools": [{"host": CONFIG["pool_host"], "user": CONFIG["pool_user"] + ".rig1"}]}]
+        if endpoint == "/account/balance":
+            return self.balance
+        if endpoint == "/rig":
+            return {"records": self.rigs}
+        if endpoint == "/rental" and method == "PUT":
+            self.puts.append(body)
+            if self.put_error:
+                raise self.put_error
+            return {"id": 1000 + body["rig"]}
+        if endpoint.startswith("/rental/"):
+            rid = int(endpoint.split("/")[-1])
+            pct = self.delivered.get(rid, 100)
+            return {"rig": {"name": f"rig{rid}"},
+                    "hashrate": {"advertised": {"hash": "100", "type": "th"},
+                                 "average": {"hash": str(pct), "type": "th", "percent": str(pct)}}}
+        raise AssertionError(f"unexpected call {method} {endpoint}")
+
+    def run_at(self, seconds, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            autorent.main(list(args), now=LAUNCH + seconds)
+        return out.getvalue()
+
+    def launch(self, runs=5, blocks=5):
+        """A few 5 minute cron runs with the chain moving fast enough to trigger."""
+        for i in range(runs):
+            self.height += blocks
+            self.run_at(i * 300)
+
+    def state(self):
+        return json.loads(autorent.STATE.read_text())
+
+    # --- tests ---
+
+    def test_waits_for_blocks_to_speed_up(self):
+        self.height = 1
+        for i in range(12):
+            self.height += i % 3 == 0        # a block every 15 minutes
+            self.run_at(i * 300)
+        self.assertEqual(self.puts, [])
+
+    def test_rents_once_when_blocks_speed_up(self):
+        self.launch(runs=10)
+        self.assertEqual([p["rig"] for p in self.puts], [1, 2])
+        self.assertIn("Rented 0.37 PH for 48h", self.posts[0])
+
+    def test_does_nothing_before_launch(self):
+        self.height = 500
+        self.run_at(-HOUR)
+        self.assertEqual(self.puts, [])
+
+    def test_ignores_old_testnet_height(self):
+        self.height = CONFIG["max_height"] + 5000
+        self.launch(blocks=20)
+        self.assertEqual(self.puts, [])
+
+    def test_skips_wrong_expensive_and_rented_rigs(self):
+        self.rigs = [rig(1, "Whatsminer M50"), rig(2, "Antminer S19", btc=0.01), rig(3, "farm 12"),
+                     rig(4, "S21", status={"rented": True}), rig(5, "unit 7", description="Antminer S19k Pro")]
+        out = self.run_at(0, "--dry-run")
+        self.assertIn("WOULD RENT 5 ", out)
+        self.assertEqual(out.count("WOULD RENT"), 1)
+
+    def test_does_not_overshoot_the_target(self):
+        self.rigs = [rig(1, "S21", 1.2), rig(2, "S21 farm", 1.4, 0.00051), rig(3, "S19", 0.8, 0.00052)]
+        out = self.run_at(0, "--dry-run")
+        self.assertIn("total 2.00 PH", out)          # 1.2 + 0.8, the 1.4 would have made 2.6
+
+    def test_dry_run_rents_nothing(self):
+        self.run_at(0, "--dry-run")
+        self.assertEqual((self.puts, self.posts), ([], []))
+        self.assertFalse(autorent.STATE.exists())
+
+    def test_refuses_profile_pointing_elsewhere(self):
+        autorent.CONFIG.write_text(json.dumps({**CONFIG, "pool_host": "other-pool.com"}))
+        with self.assertRaises(RuntimeError):
+            self.run_at(0, "--dry-run")
+
+
+if __name__ == "__main__":
+    unittest.main()
