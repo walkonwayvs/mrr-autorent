@@ -17,6 +17,7 @@
   "block_reward": 4,
   "pool_fee": 0.03,
 
+  "currency": "BTC",
   "target_ph": 2.0,
   "rental_hours": 48,
   "spend_share": 0.85,

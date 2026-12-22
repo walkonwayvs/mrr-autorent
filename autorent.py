@@ -87,7 +87,7 @@ def per_ph(price, unit):
 def search_rigs(algo, hours):
     found = []
     for offset in range(0, 1500, 100):
-        q = {"type": algo, "currency": "ETH", "count": 100, "offset": offset, "orderby": "price",
+        q = {"type": algo, "currency": CFG["currency"], "count": 100, "offset": offset, "orderby": "price",
              "orderdir": "asc", "minhours": {"max": hours}, "maxhours": {"min": hours}}
         try:
             page = mrr("GET", "/rig", q)
@@ -106,16 +106,16 @@ def usable(rig, hours):
     return (re.search(CFG["good_names"], text, re.I) and not re.search(CFG["bad_names"], text, re.I)
             and str(rig.get("online")).lower() in ("true", "1")
             and str(rig["status"].get("rented")).lower() in ("false", "0")
-            and str(rig["price"]["ETH"].get("enabled")).lower() in ("true", "1")
+            and str(rig["price"][CFG["currency"]].get("enabled")).lower() in ("true", "1")
             and float(rig["minhours"]) <= hours <= float(rig["maxhours"]))
 
 
-def eth_per_btc(rigs):
-    """The going ETH/BTC rate, taken as the median across every listing."""
+def units_per_btc(rigs):
+    """What one BTC is worth in our currency, taken as the median across every listing."""
     ratios = []
     for r in rigs:
         try:
-            ratios.append(float(r["price"]["ETH"]["price"]) / float(r["price"]["BTC"]["price"]))
+            ratios.append(float(r["price"][CFG["currency"]]["price"]) / float(r["price"]["BTC"]["price"]))
         except (KeyError, TypeError, ValueError, ZeroDivisionError):
             pass
     return sorted(ratios)[len(ratios) // 2] if ratios else 0
@@ -124,7 +124,7 @@ def eth_per_btc(rigs):
 def pick_rigs(algo, budget, target_ph, hours, max_btc):
     """Cheapest usable rigs first, until the target or the budget runs out."""
     choices, rigs = [], search_rigs(algo, hours)
-    rate = eth_per_btc(rigs)
+    rate = units_per_btc(rigs)
     for r in rigs:
         try:
             if not usable(r, hours):
@@ -132,7 +132,7 @@ def pick_rigs(algo, budget, target_ph, hours, max_btc):
             unit = r["price"]["type"]
             adv = r["hashrate"]["advertised"]
             ph = float(adv["hash"]) * UNIT[adv["type"].lower()] / UNIT["ph"]
-            price = per_ph(r["price"]["ETH"], unit)
+            price = per_ph(r["price"][CFG["currency"]], unit)
             btc_ph = price / rate        # what we'd really pay, in BTC so caps are comparable
         except (KeyError, TypeError, ValueError, ZeroDivisionError):
             continue
@@ -163,15 +163,15 @@ def find_profile():
 
 
 def balance():
-    return float(mrr("GET", "/account/balance")["ETH"]["confirmed"])
+    return float(mrr("GET", "/account/balance")[CFG["currency"]]["confirmed"])
 
 
 def show(basket, bal, verb, hours):
     for c in basket:
         print(f"{verb} {c['id']} {c['name'][:36]} {c['ph'] * 1000:.0f} TH "
-              f"{c['cost']:.5f} ETH ({c['btc_ph']:.6f} BTC/PH/day)")
+              f"{c['cost']:.5f} {CFG['currency']} ({c['btc_ph']:.6f} BTC/PH/day)")
     print(f"total {sum(c['ph'] for c in basket):.2f} PH for {hours}h, "
-          f"{sum(c['cost'] for c in basket):.5f} of {bal:.5f} ETH")
+          f"{sum(c['cost'] for c in basket):.5f} of {bal:.5f} {CFG['currency']}")
 
 
 def rent(s, basket, profile_id, hours):
@@ -179,7 +179,8 @@ def rent(s, basket, profile_id, hours):
     done, refused, unclear = [], [], []
     for c in basket:
         try:
-            r = mrr("PUT", "/rental", {"rig": c["id"], "length": hours, "profile": profile_id, "currency": "ETH"})
+            r = mrr("PUT", "/rental", {"rig": c["id"], "length": hours, "profile": profile_id,
+                                         "currency": CFG["currency"]})
         except RuntimeError as e:                    # MRR said no
             refused.append(f"{c['name'][:30]}: {str(e)[:80]}")
             continue
@@ -303,7 +304,7 @@ def top_up(s, now, target_ph, hours, max_btc):
     done, refused, unclear = rent(s, basket, profile_id, hours)
     save(s)
     msg = (f"⛏️ Top-up: rented {sum(c['ph'] for c in done):.2f} PH for {hours}h, "
-           f"about {sum(c['cost'] for c in done):.4f} ETH.")
+           f"about {sum(c['cost'] for c in done):.5f} {CFG['currency']}.")
     if refused:
         msg += "\nRefused: " + "; ".join(refused)
     if unclear:
@@ -317,6 +318,7 @@ def parse(argv):
     p.add_argument("--dry-run", action="store_true", help="show what would be rented, without renting")
     p.add_argument("--now", nargs=3, type=float, metavar=("PH", "HOURS", "MAX_PRICE"),
                    help="rent up to PH for HOURS now, at MAX_PRICE BTC per PH per day or less")
+    p.add_argument("--currency", choices=["BTC", "ETH"], help="which MRR balance to spend, overrides the config")
     return p.parse_args(argv)
 
 
@@ -335,6 +337,7 @@ def run(args, now):
     global CFG, DRY
     DRY = args.dry_run
     CFG = json.loads(CONFIG.read_text())
+    CFG["currency"] = args.currency or CFG["currency"]
     s = load_state()
 
     if args.now:
@@ -383,7 +386,7 @@ def run(args, now):
         post("⚠️ Rental results unclear, CHECK MRR BY HAND. Not retrying.\n" + "\n".join(unclear))
         return
     msg = (f"⛏️ Rented {sum(c['ph'] for c in done):.2f} PH for {hours}h ({reason}), "
-           f"about {sum(c['cost'] for c in done):.4f} ETH.\n"
+           f"about {sum(c['cost'] for c in done):.5f} {CFG['currency']}.\n"
            + "\n".join(f"• {c['name'][:40]}: {c['ph'] * 1000:.0f} TH/s" for c in done))
     if refused:
         msg += "\nRefused: " + "; ".join(refused)

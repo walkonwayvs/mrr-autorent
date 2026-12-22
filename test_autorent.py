@@ -172,9 +172,10 @@ class AutorentTest(unittest.TestCase):
 
     def test_skips_rigs_that_charge_extra_in_eth(self):
         self.rigs = [rig(1, "S19"), rig(2, "S19"), rig(3, "S21", btc=0.0004, eth=0.0008 * 32)]
-        out = self.run_at(0, "--dry-run")
+        out = self.run_at(0, "--dry-run", "--currency", "ETH")
         self.assertIn("WOULD RENT 1 ", out)
         self.assertNotIn("WOULD RENT 3 ", out)
+        self.assertIn("WOULD RENT 3 ", self.run_at(0, "--dry-run"))     # fine when paying in BTC
 
     def test_deadline_rents_on_a_slow_chain(self):
         self.height = 3
@@ -235,6 +236,20 @@ class AutorentTest(unittest.TestCase):
         self.run_at(HOUR, "--now", "10", "24", "0.0009")
         self.assertEqual([(p["rig"], p["length"]) for p in self.puts], [(8, 24)])
         self.assertEqual(self.state()["rentals"], [1001, 1002, 1008])
+
+    def test_spends_the_chosen_balance(self):
+        self.launch()
+        self.assertEqual({p["currency"] for p in self.puts}, {"BTC"})
+        self.run_at(HOUR, "--now", "1", "24", "0.0009", "--currency", "ETH")
+        self.assertEqual(self.puts[-1]["currency"], "ETH")
+
+    def test_never_spends_more_than_its_share(self):
+        self.rigs = [rig(i, "S19", 0.1) for i in range(1, 40)]
+        self.balance["BTC"]["confirmed"] = "0.0005"
+        out = self.run_at(0, "--dry-run")
+        spent = float(out.split("PH for 48h, ")[1].split(" of")[0])
+        self.assertLessEqual(spent, 0.0005 * CONFIG["spend_share"])
+        self.assertGreater(spent, 0)
 
 
 if __name__ == "__main__":
