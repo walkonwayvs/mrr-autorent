@@ -188,6 +188,19 @@ class AutorentTest(unittest.TestCase):
         self.assertEqual(len(self.posts), 1)
         self.assertIn("Nothing has been rented", self.posts[0])
 
+    def test_timeout_is_never_retried(self):
+        self.put_error = TimeoutError("timed out")
+        self.launch(runs=10)
+        self.assertEqual(len(self.puts), 2)          # one attempt per rig, ever
+        self.assertIn("CHECK MRR BY HAND", self.posts[0])
+
+    def test_refusal_is_retried(self):
+        self.put_error = RuntimeError("rig already rented")
+        self.launch(runs=5)
+        self.put_error = None
+        self.launch(runs=6)
+        self.assertEqual(len(self.state()["rentals"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

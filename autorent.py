@@ -172,18 +172,24 @@ def show(basket, bal, verb, hours):
 
 
 def rent(s, basket, profile_id, hours):
-    """Rent every rig in the basket. Returns (rented, refused)."""
-    done, refused = [], []
+    """Rent every rig in the basket. Returns (rented, refused, unclear)."""
+    done, refused, unclear = [], [], []
     for c in basket:
         try:
             r = mrr("PUT", "/rental", {"rig": c["id"], "length": hours, "profile": profile_id, "currency": "ETH"})
-        except Exception as e:
+        except RuntimeError as e:                    # MRR said no
             refused.append(f"{c['name'][:30]}: {str(e)[:80]}")
             continue
+        except Exception as e:                       # timeout or garbled reply, may have gone through
+            unclear.append(f"{c['name'][:30]}: {str(e)[:80]}")
+            continue
         done.append(c)
-        s["rentals"].append(r["id"])
+        if isinstance(r, dict) and r.get("id") is not None:
+            s["rentals"].append(r["id"])
+        else:
+            unclear.append(f"{c['name'][:30]}: rented, but no rental id came back")
         save(s)
-    return done, refused
+    return done, refused, unclear
 
 
 def rental(rid):
@@ -213,6 +219,9 @@ def estimate(s, now):
 
 
 def health_check(s):
+    if not s["rentals"]:
+        post("⚠️ Rented, but no rental ids were saved. Check MRR by hand.")
+        return
     slow = []
     for rid in s["rentals"]:
         try:
@@ -321,17 +330,24 @@ def main(argv=None, now=None):
 
     s.update(rented=True, rented_at=now, last_status=now)
     save(s)                                          # mark first so a crash can't rent twice
-    done, refused = rent(s, basket, profile_id, hours)
-    if not done:
-        s["rented"] = False                          # nothing went through, safe to try again
+    done, refused, unclear = rent(s, basket, profile_id, hours)
+    if not done and not unclear:
+        s["rented"] = False                          # MRR refused every one, safe to try again
+        s["errors"] += 1
         save(s)
-        post("⚠️ Every rental attempt failed, will retry.\n" + "\n".join(refused))
+        if s["errors"] % 12 == 1:
+            post("⚠️ Every rental was refused, will retry.\n" + "\n".join(refused))
+        return
+    if not done:
+        post("⚠️ Rental results unclear, CHECK MRR BY HAND. Not retrying.\n" + "\n".join(unclear))
         return
     msg = (f"⛏️ Rented {sum(c['ph'] for c in done):.2f} PH for {hours}h ({reason}), "
            f"about {sum(c['cost'] for c in done):.4f} ETH.\n"
            + "\n".join(f"• {c['name'][:40]}: {c['ph'] * 1000:.0f} TH/s" for c in done))
     if refused:
         msg += "\nRefused: " + "; ".join(refused)
+    if unclear:
+        msg += "\nCHECK MRR, outcome unclear: " + "; ".join(unclear)
     post(msg)
 
 
