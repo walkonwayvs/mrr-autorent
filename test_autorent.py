@@ -163,12 +163,27 @@ class AutorentTest(unittest.TestCase):
         expected = 2 * 100e12 * 2 * HOUR / (self.difficulty * 2 ** 32) * 4 * 0.97
         self.assertAlmostEqual(self.state()["coins"], expected, places=6)
 
-    def test_flags_dead_rig_after_45_minutes(self):
+    def test_warns_once_per_dead_rig(self):
         self.delivered = {1001: 0}
         self.launch(runs=4)
-        self.run_at(900 + 46 * 60)
-        self.assertIn("rig1001 (0%)", self.posts[-1])
-        self.assertNotIn("rig1002", self.posts[-1])
+        self.posts.clear()
+        self.run_at(900 + 40 * 60)
+        self.assertEqual(self.posts, [])             # still ramping up
+        for h in range(1, 20):
+            self.run_at(900 + h * HOUR)
+        self.assertEqual(len(self.posts), 1)
+        self.assertIn("rig1001 (0%)", self.posts[0])
+        self.assertNotIn("rig1002", self.posts[0])
+        self.delivered[1002] = 10
+        self.run_at(900 + 21 * HOUR)
+        self.assertIn("rig1002 (10%)", self.posts[1])
+
+    def test_silent_when_everything_works(self):
+        self.launch(runs=4)
+        self.posts.clear()
+        for h in range(1, 48):
+            self.run_at(900 + h * HOUR)
+        self.assertEqual(self.posts, [])
 
     def test_skips_rigs_that_charge_extra_in_eth(self):
         self.rigs = [rig(1, "S19"), rig(2, "S19"), rig(3, "S21", btc=0.0004, eth=0.0008 * 32)]

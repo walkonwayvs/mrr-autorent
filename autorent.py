@@ -20,7 +20,7 @@ UA = {"User-Agent": "mrr-autorent"}
 UNIT = {"hash": 1, "kh": 1e3, "mh": 1e6, "gh": 1e9, "th": 1e12, "ph": 1e15, "eh": 1e18}
 
 MRR_FEE = 1.03               # MRR adds 3% on top of the listed price
-STATUS_EVERY = 6 * 3600
+SETTLE = 45 * 60             # how long a rig gets to ramp up before it can be called slow
 TRIGGER_BLOCKS = 10          # this many new blocks...
 TRIGGER_WINDOW = (14 * 60, 30 * 60)      # ...since a sample this old means difficulty has caught up
 
@@ -31,7 +31,8 @@ DRY = False                  # --dry-run prints Discord posts instead of sending
 def load_state():
     if STATE.exists():
         return json.loads(STATE.read_text())
-    return {"samples": [], "rented": False, "rentals": [], "last_status": 0, "final_sent": False, "errors": 0}
+    return {"samples": [], "rented": False, "rentals": [], "started": {}, "warned": [],
+            "final_sent": False, "errors": 0}
 
 
 def save(s):
@@ -175,7 +176,7 @@ def show(basket, bal, verb, hours):
           f"{sum(c['cost'] for c in basket):.5f} of {bal:.5f} {CFG['currency']}")
 
 
-def rent(s, basket, profile_id, hours):
+def rent(s, basket, profile_id, hours, now):
     """Rent every rig in the basket. Returns (rented, refused, unclear)."""
     done, refused, unclear = [], [], []
     for c in basket:
@@ -191,6 +192,7 @@ def rent(s, basket, profile_id, hours):
         done.append(c)
         if isinstance(r, dict) and r.get("id") is not None:
             s["rentals"].append(r["id"])
+            s["started"][str(r["id"])] = now
         else:
             unclear.append(f"{c['name'][:30]}: rented, but no rental id came back")
         save(s)
@@ -223,25 +225,25 @@ def estimate(s, now):
     s["estimated_at"] = now
 
 
-def health_check(s):
-    if not s["rentals"]:
-        post("⚠️ Rented, but no rental ids were saved. Check MRR by hand.")
-        return
+def warn_slow(s, now):
+    """One warning per rig that has settled in and still delivers under half its hashrate."""
     slow = []
     for rid in s["rentals"]:
+        if rid in s["warned"] or now < s["started"][str(rid)] + SETTLE:
+            continue
         try:
             name, pct, _ = rental(rid)
-            if pct < 50:
-                slow.append(f"{name} ({pct:.0f}%)")
         except Exception:
-            slow.append(f"rental {rid} (couldn't read)")
+            continue                 # MRR hiccup, look again next run
+        if pct < 50:
+            slow.append(f"{name} ({pct:.0f}%)")
+            s["warned"].append(rid)
     if slow:
-        post("⚠️ Under half their hashrate after 45 minutes: " + "; ".join(slow))
-    else:
-        post("✅ Every rental is mining after 45 minutes.")
+        post("⚠️ Delivering under half their hashrate: " + "; ".join(slow)
+             + ". Worth an MRR ticket if it lasts.")
 
 
-def report(s, final=False):
+def report(s):
     lines = []
     for rid in s["rentals"]:
         try:
@@ -249,22 +251,19 @@ def report(s, final=False):
             lines.append(f"• {name}: {pct:.0f}% delivered")
         except Exception as e:
             lines.append(f"• rental {rid}: couldn't read ({str(e)[:60]})")
-    post(("🏁 Rentals finished.\n" if final else "📊 Rental update.\n") + "\n".join(lines)
-         + f"\nAbout {s.get('coins', 0):.1f} {CFG['coin']} so far (estimate, the pool has the real number)")
+    post("🏁 Rentals finished.\n" + "\n".join(lines)
+         + f"\nAbout {s.get('coins', 0):.1f} {CFG['coin']} mined (estimate, the pool has the real number)")
 
 
 def watch(s, now):
-    if now < s["rented_at"] + CFG["rental_hours"] * 3600 + 300:
-        estimate(s, now)
-    if not s.get("health_sent") and now >= s["rented_at"] + 45 * 60:
-        health_check(s)
-        s["health_sent"] = True
-    if not s["final_sent"] and now >= s["rented_at"] + CFG["rental_hours"] * 3600 + 600:
-        report(s, final=True)
-        s["final_sent"] = True
-    elif not s["final_sent"] and now - s["last_status"] >= STATUS_EVERY:
+    if s["final_sent"]:
+        return
+    if now >= s["rented_at"] + CFG["rental_hours"] * 3600 + 600:
         report(s)
-        s["last_status"] = now
+        s["final_sent"] = True
+    else:
+        estimate(s, now)
+        warn_slow(s, now)
     save(s)
 
 
@@ -302,7 +301,7 @@ def top_up(s, now, target_ph, hours, max_btc):
     if DRY or not basket:
         return
     s.setdefault("rented_at", now)
-    done, refused, unclear = rent(s, basket, profile_id, hours)
+    done, refused, unclear = rent(s, basket, profile_id, hours, now)
     save(s)
     msg = (f"⛏️ Top-up: rented {sum(c['ph'] for c in done):.2f} PH for {hours}h, "
            f"about {sum(c['cost'] for c in done):.5f} {CFG['currency']}.")
@@ -373,9 +372,9 @@ def run(args, now):
         save(s)
         return
 
-    s.update(rented=True, rented_at=now, last_status=now)
+    s.update(rented=True, rented_at=now)
     save(s)                                          # mark first so a crash can't rent twice
-    done, refused, unclear = rent(s, basket, profile_id, hours)
+    done, refused, unclear = rent(s, basket, profile_id, hours, now)
     if not done and not unclear:
         s["rented"] = False                          # MRR refused every one, safe to try again
         s["errors"] += 1
