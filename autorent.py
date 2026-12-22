@@ -269,8 +269,11 @@ def should_rent(s, now):
         if older and h - older[-1][1] >= TRIGGER_BLOCKS:
             pace = (now - older[-1][0]) / (h - older[-1][1])
             return f"blocks now about every {pace:.0f}s (height {h})"
-    if now >= launch + CFG["deadline_hours"] * 3600:
+    if s["samples"] and now >= launch + CFG["deadline_hours"] * 3600:
         return "deadline reached"
+    if not s["samples"] and now >= launch + 5400 and not s.get("missing_sent"):
+        post("⚠️ 90 minutes after launch and still no new blocks visible. Nothing has been rented.")
+        s["missing_sent"] = True
     return None
 
 

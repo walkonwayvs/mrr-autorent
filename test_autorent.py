@@ -175,6 +175,19 @@ class AutorentTest(unittest.TestCase):
         self.assertIn("WOULD RENT 1 ", out)
         self.assertNotIn("WOULD RENT 3 ", out)
 
+    def test_deadline_rents_on_a_slow_chain(self):
+        self.height = 3
+        self.run_at(CONFIG["deadline_hours"] * HOUR)
+        self.assertEqual(len(self.puts), 2)
+
+    def test_late_launch_warns_and_rents_nothing(self):
+        self.height = CONFIG["max_height"] + 5000
+        for h in range(12):
+            self.run_at(h * HOUR)
+        self.assertEqual(self.puts, [])
+        self.assertEqual(len(self.posts), 1)
+        self.assertIn("Nothing has been rented", self.posts[0])
+
 
 if __name__ == "__main__":
     unittest.main()
